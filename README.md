@@ -55,7 +55,7 @@ declines before the window is full, and the decline is not linear in window size
   as input length grows, with substantial loss well before the advertised
   limit, and degradation varies by task and by where the relevant content sits
   in the context.
-- **RULER (Hsieh et al., 2023).** Effective context length is far below the
+- **RULER (Hsieh et al., 2024).** Effective context length is far below the
   claimed context length for most models; only a handful of models reach their
   stated window on multi-hop and aggregation tasks.
 - **NoLiMa (2025).** Removing literal lexical overlap between question and
@@ -138,7 +138,9 @@ Three things this buys:
 ### As a package
 
 ```bash
-pi install npm:pi-optimal-compaction
+pi install git:github.com/0xVirlx/pi-optimal-compaction
+# or
+pi install https://github.com/0xVirlx/pi-optimal-compaction
 ```
 
 ### As a drop-in
@@ -343,6 +345,101 @@ compaction entry. It also removes the race for RPC clients that send their next
 prompt on `agent_settled`, which would otherwise hit `Cannot submit a prompt while
 compaction is in progress`.
 
+### Empirical sweep (128K & 256K local models)
+
+The argument above is a design argument. This is the measurement.
+
+[benchmarks/context_rot_bench.py](benchmarks/context_rot_bench.py) drives any
+OpenAI-compatible chat-completions endpoint. Ten checks are scored 0/1 at
+temperature 0: three mutable settings re-declared mid-session (latest value
+wins), three NoLiMa-style retrievals with no lexical overlap against the sentence
+that carries the answer, two aggregation checks over `SEV1_ROLLBACK` incidents
+buried among decoy `INFO`/`WARN`/`RESOLVED` records, and one strict output-schema
+check. The haystack is a synthetic long engineering session generated from a
+seeded PRNG, so each seed yields different filler and no prompt is served twice
+from a warm KV prefix cache.
+
+The script carries no host, key or model of its own — every one comes from a
+flag, so it is safe to publish and reproducible against your own serve:
+
+```bash
+python3 benchmarks/context_rot_bench.py --selftest
+
+export BENCH_API_KEY=...
+python3 benchmarks/context_rot_bench.py \
+    --base-url http://localhost:8080/v1 --api-key-env BENCH_API_KEY \
+    --model your/local-model --depths 16000,48000,72000,94000,112000 \
+    --seeds 2 --reasoning-effort medium --max-tokens 4096 \
+    --out /tmp/context-rot.jsonl
+```
+
+`--selftest` is offline: it regenerates the haystack, confirms the ground truth
+is recoverable from it, and checks the scorer accepts a perfect answer (10/10)
+and rejects stale values (3/10). No network, no key. Run it in CI and on every
+edit.
+
+Measured on two local reasoning models, `reasoning_effort: medium`, 20 checks per
+depth point (2 seeds × 10 checks). TTFT is time to first streamed token, averaged
+over the two seeds:
+
+**Local 128K reasoning model** — 35B MoE, 131,072 context window
+
+| Prompt depth | % of window | Score | TTFT |
+|---|---|---|---|
+| 16K | 12.6% | 20/20 | 19.2s |
+| 48K | 37.8% | 20/20 | 59.0s |
+| 72K | 56.6% | 20/20 | 89.7s |
+| **94K** | **73.8%** | **20/20** | **118.2s** |
+| 112K | 88.2% | 18/20 | 142.6s |
+
+**Local 256K reasoning model** — 262,144 context window
+
+| Prompt depth | % of window | Score | TTFT |
+|---|---|---|---|
+| 16K | 6.3% | 20/20 | 8.0s |
+| 64K | 25.2% | 20/20 | 35.1s |
+| 128K | 50.5% | 20/20 | 74.2s |
+| **170K** | **67.2%** | **20/20** | **101.9s** |
+| 220K | 86.6% | 20/20 | 135.1s |
+
+Bold is where this policy's threshold sits for that tier — `0.72 × 131072 =
+94,371` and `0.65 × 262144 = 170,393`. Percentages are measured `prompt_tokens`
+over the window, not the requested depth; the two differ by up to 4% because the
+calibrated prompt lands inside the `--tolerance` band.
+
+At 112K on the 128K model one of the two seeds returned five of the six
+`SEV1_ROLLBACK` ids (`sev1_count: 5`); everything else still passed. That is the
+first accuracy failure in the sweep, and it lands at 114,688–115,546 prompt
+tokens — the same place Pi's native trigger fires for that model
+(`131072 - 16384 = 114,688`, 87.5%). Pi begins compacting exactly where quality
+has already started to slip, which is the whole problem this extension exists to
+move earlier.
+
+What this does not show:
+
+- **Two seeds is a direction, not a curve.** `n=2` per point is two independent
+  prompts. Enough to see the trend and to trust the latency column, not enough to
+  resolve a single percentage point. Do not read the 18/20 as a precise rate.
+- **Failure is task-shaped, not a cliff.** Re-run with `--incidents 24` and the
+  picture changes per task. On the 128K model the aggregation checks lose 1–2 of
+  the 24 ids already at 72K (reported 22 and 23) while the other eight checks stay
+  perfect; at 112K it instead loses the output schema to a prose wrapper. On the
+  256K model `sev1_list` first fails on ordering, not recall, at 128K, and still
+  passes at 220K. Any single "effective context length" number averages over
+  that.
+- **The 256K ratio is not justified by accuracy loss.** Every standard point down
+  to 86.6% still scores 20/20 on that model, so `0.65` there buys nothing in
+  measured quality. It is justified by the two things below instead.
+
+Which is the conclusion worth keeping: **on these models TTFT grows linearly with
+prompt length — ~100–120s at 65–74% of the window, long before any accuracy check
+fails.** Compacting early pays even while retrieval quality is still near 100%,
+because the turn you avoid is the one that spends two minutes in prefill and then
+still has to fit its reasoning plus its answer into what is left of the window.
+Accuracy decides where the floor is; prefill latency and output headroom decide
+where to actually compact, and that is comfortably below the point where Pi's
+fixed reserve would have fired.
+
 ## Development
 
 ```bash
@@ -359,6 +456,7 @@ src/policy.ts                       threshold curve, guards, override parsing, s
 extensions/optimal-compaction.ts    Pi wiring: events, command, notifications
 test/policy.test.ts                 policy and guard behaviour
 test/extension.test.ts              extension behaviour against a simulated Pi
+benchmarks/context_rot_bench.py     reproducible long-context quality + latency sweep
 ```
 
 ## License
