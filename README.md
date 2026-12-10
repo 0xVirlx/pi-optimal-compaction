@@ -1,0 +1,301 @@
+# pi-optimal-compaction
+
+A [Pi](https://pi.dev) extension that compacts the context window at a threshold
+chosen for the model's window size, instead of Pi's fixed 16384-token reserve.
+
+Pi compacts late. On a 1M-token window the built-in policy waits until 98.4% of
+the window is full before summarising. That leaves no room for the next turn,
+and it means most of the conversation is spent in the range where long-context
+quality has already degraded.
+
+This extension watches `agent_settled` — after a run has fully finished, never
+mid-turn — and requests compaction once the context crosses a window-aware
+threshold.
+
+## The problem
+
+### A fixed reserve does not fit a 1M-token window
+
+Pi triggers auto-compaction when:
+
+```text
+contextTokens > contextWindow - reserveTokens     # reserveTokens defaults to 16384
+```
+
+A constant reserve is the right shape for a constant window. For windows that
+differ by more than 30x, it produces wildly different behaviour:
+
+| Window | Pi's threshold | Fires at |
+|---|---|---|
+| 32,768 | 16,384 | 50.0% |
+| 131,072 | 114,688 | 87.5% |
+| 1,000,000 | 983,616 | 98.4% |
+| 2,000,000 | 1,983,616 | 99.2% |
+
+At 98.4% there is 16,384 tokens left. That has to cover the assistant's next
+output, its reasoning tokens, incoming tool results, and then the summarisation
+request itself, which is a full-context prompt. Anything short of a perfectly
+sized turn overflows, and Pi recovers by compacting *after* the overflow —
+the expensive path.
+
+### Reasoning models make it worse
+
+A local reasoning model configured with `maxTokens: 8192` can spend most of that
+budget on hidden reasoning before emitting a token of visible output. A turn
+started with 16,384 tokens of headroom can still be cut off mid-reasoning. When
+that happens the summary is generated from a truncated turn, so the damage
+persists into the compacted history.
+
+## Evidence for compacting early
+
+Each of these is a different measurement of the same effect: usable quality
+declines before the window is full, and the decline is not linear in window size.
+
+- **Chroma, *Context Rot* (July 2025).** Across many models, accuracy degrades
+  as input length grows, with substantial loss well before the advertised
+  limit, and degradation varies by task and by where the relevant content sits
+  in the context.
+- **RULER (Hsieh et al., 2023).** Effective context length is far below the
+  claimed context length for most models; only a handful of models reach their
+  stated window on multi-hop and aggregation tasks.
+- **NoLiMa (2025).** Removing literal lexical overlap between question and
+  needle drops effective length sharply, even for models that score well on
+  classic needle-in-a-haystack at full window.
+- **MRCR v2.** Long-context multi-turn retrieval shows a similar gap between
+  advertised and effective window.
+- **Observed auto-compact points.** Claude Code's automatic compaction for
+  1M-token models is reported to engage in the ~367K–400K range rather than near
+  the window limit. This is a design reference from a production system, not a
+  published benchmark.
+
+The honest summary: the exact numbers are contested and model-specific, but the
+direction is not. Compacting near the end of the window is the worst place to do
+it. The 380K ceiling below is a deliberately conservative, round approximation of
+where the best-documented large-window systems stop trusting the window.
+
+## The curve
+
+Thresholds are a fraction of the window, with a floor on the reserve and a hard
+ceiling for very large windows.
+
+| Tier | Window range | Ratio |
+|---|---|---|
+| Small | `<= 64,000` | `0.65` |
+| 128K | `64,001 – 160,000` | `0.72` |
+| 200K–262K | `160,001 – 320,000` | `0.65` |
+| 400K–512K | `320,001 – 600,000` | `0.55` |
+| 1M+ | `> 600,000` | `min(0.45 × window, 380,000)` |
+
+The `0.72` tier is the highest ratio in the curve on purpose. That range is
+where the gap between advertised and effective context is best characterised,
+and where the fixed reserve is demonstrably too small.
+
+### Resulting thresholds
+
+Measured from the implementation with `maxTokens: 8192`:
+
+| Context window | Threshold | % of window | Pi's % | Extra headroom |
+|---|---|---|---|---|
+| 32,768 | 12,576 | 38.4% | 50.0% | 3,808 |
+| 64,000 | 41,600 | 65.0% | 74.4% | 6,016 |
+| 131,072 | 94,371 | 72.0% | 87.5% | 20,317 |
+| 200,000 | 130,000 | 65.0% | 91.8% | 53,616 |
+| 262,144 | 170,393 | 65.0% | 93.8% | 75,367 |
+| 400,000 | 220,000 | 55.0% | 95.9% | 163,616 |
+| 512,000 | 281,600 | 55.0% | 96.8% | 214,016 |
+| 1,000,000 | 380,000 | 38.0% | 98.4% | 603,616 |
+| 2,000,000 | 380,000 | 19.0% | 99.2% | 1,603,616 |
+
+The 32,768 row is capped by the output-safety guard rather than by `0.65`: at
+that size, `0.65 × window` would leave only 11,469 tokens, less than the reserve.
+
+## Output-safety guard
+
+Every threshold, including explicit overrides, is clamped so it never claims
+more of the window than is safe:
+
+```text
+reserve       = max(maxTokens + 12,000, 16,384 + 1)
+max threshold = contextWindow - reserve
+final         = max(4,096, min(curve target, max threshold))
+```
+
+Three things this buys:
+
+1. **Never later than Pi.** The `+1` keeps the tuned threshold strictly below
+   Pi's own `contextWindow - 16384`, so this policy always fires first and the
+   two never race.
+2. **Never starves the next turn.** `maxTokens + 12,000` covers the model's full
+   output budget plus a fixed band for system prompt, tool schemas and incoming
+   tool results.
+3. **Never guesses.** If a model declares an output limit too large for its own
+   window (`maxTokens` exceeding what the window can reserve), no threshold can
+   satisfy the guard. The extension stands down and lets Pi's native compaction
+   handle it, rather than firing a threshold that guarantees a truncated turn.
+
+## Install
+
+### As a package
+
+```bash
+pi install npm:pi-optimal-compaction
+```
+
+### As a drop-in
+
+```bash
+git clone https://github.com/0xVirlx/pi-optimal-compaction.git
+ln -s "$PWD/pi-optimal-compaction/extensions/optimal-compaction.ts" \
+      ~/.pi/agent/extensions/optimal-compaction.ts
+```
+
+The extension imports `../src/policy.ts`, so it must keep its position inside
+the package. Pi canonicalises the path with `realpathSync` before loading, which
+is why a symlinked drop-in resolves the sibling import correctly. A plain *copy*
+of `optimal-compaction.ts` into `~/.pi/agent/extensions/` will fail to find
+`../src/policy.ts` — symlink it, or install the package.
+
+Reload with `/reload` after installing either way.
+
+## Usage
+
+### `/compact-policy`
+
+| Command | Effect |
+|---|---|
+| `/compact-policy status` | Current threshold, its source, and live usage |
+| `/compact-policy off` | Disable for this session |
+| `/compact-policy on` | Re-enable |
+| `/compact-policy reset` | Drop the session override, back to the curve |
+| `/compact-policy 60%` | Pin to 60% of the active window |
+| `/compact-policy 95k` | Pin to 95,000 tokens |
+| `/compact-policy 380000` | Pin to 380,000 tokens |
+
+Explicit values are clamped by the same output-safety guard, so
+`/compact-policy 500k` on a 200,000-token window resolves to 179,808 and the
+status line reports the clamped value.
+
+A percentage override is resolved against the active model's window at the time
+it is read, so switching models re-evaluates it.
+
+### Environment
+
+| Variable | Effect |
+|---|---|
+| `PI_OPTIMAL_COMPACTION=off` | Start disabled (also accepts `0`, `false`) |
+| `PI_OPTIMAL_COMPACTION_THRESHOLD=60%` | Startup threshold, percentage |
+| `PI_OPTIMAL_COMPACTION_THRESHOLD=90k` | Startup threshold, ~tokens |
+| `PI_OPTIMAL_COMPACTION_THRESHOLD=350000` | Startup threshold, exact tokens |
+
+An unparsable `PI_OPTIMAL_COMPACTION_THRESHOLD` is ignored rather than fatal, so
+a typo cannot silently disable compaction.
+
+## When it compacts
+
+The extension only acts after `agent_settled`, which fires once Pi will not
+continue on its own. It never runs on `turn_end`, so it cannot abort a turn that
+is mid-flight.
+
+A compaction is requested only when *every* one of these holds:
+
+- the policy is enabled and a threshold exists for the window,
+- `getContextUsage().tokens` is non-null,
+- tokens have reached the threshold,
+- the run was not aborted,
+- the agent is idle,
+- no compaction is already in flight,
+- the current leaf has not already been compacted.
+
+`onError` and Pi's `session_compact_failed` both release the in-flight lock
+without recording the leaf, so a failed compaction is retried rather than
+suppressed. `session_compact` records the new compaction entry as the last
+compacted leaf. `session_before_switch` clears the leaf and lock state.
+
+## `maxTokens` for local reasoning models
+
+If you run a local reasoning model behind a provider that accepts
+`max_completion_tokens` or `maxTokens`, make sure the value reflects what the
+model actually spends, reasoning tokens included.
+
+Pi's model catalogue sets `max-out` per model; check the effective value with
+`pi --list-models`. Models listed with `max-out 8.2K` reserve 8,192 tokens of
+output. For a reasoning model that thinks for thousands of tokens before
+answering, that is the budget the whole turn shares — visible output plus hidden
+reasoning. If your backend allows it, raise the limit at the provider or model
+definition. The threshold guard reads `ctx.model.maxTokens` and adapts
+automatically; it does not assume a value.
+
+Two failure modes worth knowing:
+
+- **Output limit larger than the window.** The extension stands down (see the
+  output-safety guard). That is a model configuration error, not a policy bug.
+- **A backend that ignores the requested limit** and streams far more than
+  `maxTokens`. The guard cannot see that; the extra tokens arrive as context on
+  the next turn, which is the case proactive compaction handles best.
+
+## Verification
+
+`npm test` runs 71 tests on the native Node test runner, with no test framework
+dependency:
+
+- **Tier and guard invariants** across 32K, 64K, 128K, 131072, 200K, 262144,
+  400K, 512K, 1M, 1,048,576 and 2M windows: the threshold is strictly below
+  `contextWindow - 16384` in every case, and always leaves at least
+  `maxTokens + 12,000` free. Repeated across output limits from 1,024 to 32,768.
+- **Override parsing**: `off`, `on`, `reset`, `status`, `65%`, `95k`, `1.5k`,
+  plain integers, plus rejection of `0%`, `101%`, `-5`, `1e5`, `95kb`, empty
+  input and garbage.
+- **Guard behaviour**: unknown usage, below threshold, aborted, not idle,
+  disabled, in flight, same leaf twice, and lock release after failure.
+- **Extension wiring** against a simulated `ExtensionAPI` and `ExtensionContext`:
+  fires exactly once when the threshold is crossed, does not re-fire on the same
+  leaf or while in flight, retries the same leaf after `onError`, releases the
+  lock when `ctx.compact` throws synchronously, and honours `off`, `60%`, `500k`,
+  `380000` and `reset` at runtime.
+
+### Loaded by Pi 1.8.0
+
+Verified against the real `pi` 1.8.0 binary, not only unit tests:
+
+- The drop-in symlink is discovered and loaded by `~/.pi/agent/extensions/`.
+  Confirmed by a negative control: introducing a bad import into the linked file
+  makes `pi --list-models` fail with `Failed to load extension`, and the reported
+  require stack is the package's real path — proving the symlink is canonicalised
+  and `../src/policy.ts` resolves. Restoring the file restores a clean load.
+- The `pi.extensions` manifest path is exercised too: `pi -e <package-dir>` loads
+  the extension, and pointing the manifest at a file with a bad import fails.
+- The extension was additionally loaded through Pi's own jiti loader
+  (`dist/core/extensions/jiti-loader.js`) with Pi's alias map and `realpathSync`
+  canonicalisation. The factory executes and registers `agent_settled`,
+  `session_compact`, `session_compact_failed`, `session_before_switch` and the
+  `compact-policy` command.
+
+### End-to-end trace
+
+Not yet recorded. The remaining step is a live session in Pi 1.8.0 that crosses
+the threshold and produces a real compaction, with the resulting transcript
+pasted here. Until that runs, the claim this README makes is limited to what is
+listed above: the policy is exhaustively tested and the extension loads and
+registers cleanly in Pi 1.8.0.
+
+## Development
+
+```bash
+npm install
+npm run typecheck   # tsc --noEmit, strict
+npm test            # node --test, native TypeScript execution
+```
+
+Requires Node 22.18 or newer for un-flagged TypeScript execution. No build step,
+no bundler; Pi loads the TypeScript source directly through jiti.
+
+```text
+src/policy.ts                       threshold curve, guards, override parsing, state machine
+extensions/optimal-compaction.ts    Pi wiring: events, command, notifications
+test/policy.test.ts                 policy and guard behaviour
+test/extension.test.ts              extension behaviour against a simulated Pi
+```
+
+## License
+
+MIT, copyright 2026 0xVirlx.

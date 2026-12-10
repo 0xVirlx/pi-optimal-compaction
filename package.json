@@ -1,0 +1,49 @@
+{
+  "name": "pi-optimal-compaction",
+  "version": "0.1.0",
+  "description": "Context-window-aware compaction threshold for Pi: compact before long-context quality degrades, not after.",
+  "license": "MIT",
+  "author": "0xVirlx",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "compaction",
+    "context-window",
+    "long-context"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/0xVirlx/pi-optimal-compaction.git"
+  },
+  "bugs": {
+    "url": "https://github.com/0xVirlx/pi-optimal-compaction/issues"
+  },
+  "homepage": "https://github.com/0xVirlx/pi-optimal-compaction#readme",
+  "files": [
+    "extensions",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/optimal-compaction.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@types/node": "^22.18.0",
+    "typescript": "^5.9.3"
+  }
+}
