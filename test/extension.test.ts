@@ -56,13 +56,15 @@ interface ContextOptions {
   hasUI?: boolean;
 }
 
+interface CompactCall {
+  customInstructions?: string;
+  onComplete?: (result: { estimatedTokensAfter?: number }) => void;
+  onError?: (error: Error) => void;
+}
+
 interface FakeContext {
   ctx: ExtensionContext;
-  compactCalls: {
-    customInstructions?: string;
-    onComplete?: (result: unknown) => void;
-    onError?: (error: Error) => void;
-  }[];
+  compactCalls: CompactCall[];
   notifications: { message: string; type?: string }[];
 }
 
@@ -76,8 +78,8 @@ function createFakeContext(options: ContextOptions = {}): FakeContext {
     hasUI = true,
   } = options;
 
-  const compactCalls: FakeContext["compactCalls"] = [];
-  const notifications: FakeContext["notifications"] = [];
+  const compactCalls: CompactCall[] = [];
+  const notifications: { message: string; type?: string }[] = [];
 
   const ctx = {
     ui: {
@@ -97,7 +99,7 @@ function createFakeContext(options: ContextOptions = {}): FakeContext {
       contextWindow,
       percent: tokens === null ? null : (tokens / contextWindow) * 100,
     }),
-    compact: (compactOptions: FakeContext["compactCalls"][number] = {}) => {
+    compact: (compactOptions: CompactCall = {}) => {
       compactCalls.push(compactOptions);
     },
     getSystemPrompt: () => "",
@@ -120,8 +122,8 @@ function compacted(entryId = "compact-1"): SessionCompactEvent {
   return {
     type: "session_compact",
     compactionEntry: { id: entryId },
-    fromExtension: false,
-    reason: "threshold",
+    fromExtension: true,
+    reason: "manual",
     willRetry: false,
   } as unknown as SessionCompactEvent;
 }
@@ -138,6 +140,15 @@ function failed(): SessionCompactFailedEvent {
 
 function switched(): SessionBeforeSwitchEvent {
   return { type: "session_before_switch", reason: "resume" } as SessionBeforeSwitchEvent;
+}
+
+/**
+ * Completes a pending compaction the way Pi does: `session_compact` first, then
+ * `onComplete` with the context size the summary left behind.
+ */
+function finish(controller: ReturnType<typeof createController>, ctx: ExtensionContext, call: CompactCall | undefined, tokensAfter: number) {
+  controller.handleCompact(compacted("compact-1"), ctx);
+  call?.onComplete?.({ estimatedTokensAfter: tokensAfter });
 }
 
 describe("extension wiring", () => {
@@ -182,46 +193,104 @@ describe("agent_settled behaviour", () => {
     const { controller } = setup();
     const { ctx, compactCalls, notifications } = createFakeContext({ tokens: 130_000 });
 
-    await controller.handleSettled(settled(), ctx);
-
+    const pending = controller.handleSettled(settled(), ctx);
     assert.equal(compactCalls.length, 1);
     assert.equal(typeof compactCalls[0]?.onComplete, "function");
     assert.equal(typeof compactCalls[0]?.onError, "function");
     assert.match(notifications[0]?.message ?? "", /compacting/);
+
+    finish(controller, ctx, compactCalls[0], 30_000);
+    await pending;
+  });
+
+  it("resolves only after the compaction finishes", async () => {
+    const { controller } = setup();
+    const { ctx, compactCalls } = createFakeContext({ tokens: 130_000 });
+
+    let settledDone = false;
+    const pending = controller.handleSettled(settled(), ctx).then(() => {
+      settledDone = true;
+    });
+
+    await Promise.resolve();
+    assert.equal(settledDone, false);
+    assert.equal(controller.guard.inFlight, true);
+
+    finish(controller, ctx, compactCalls[0], 30_000);
+    await pending;
+
+    assert.equal(settledDone, true);
+    assert.equal(controller.guard.inFlight, false);
   });
 
   it("does not fire twice while the first compaction is in flight", async () => {
     const { controller } = setup();
     const { ctx, compactCalls } = createFakeContext({ tokens: 150_000 });
 
-    await controller.handleSettled(settled(), ctx);
+    const pending = controller.handleSettled(settled(), ctx);
     await controller.handleSettled(settled(), ctx);
 
     assert.equal(compactCalls.length, 1);
+
+    finish(controller, ctx, compactCalls[0], 30_000);
+    await pending;
   });
 
   it("does not fire twice on the same leaf after completion", async () => {
     const { controller } = setup();
     const { ctx, compactCalls } = createFakeContext({ tokens: 150_000 });
 
-    await controller.handleSettled(settled(), ctx);
-    compactCalls[0]?.onComplete?.({});
-    await controller.handleSettled(settled(), ctx);
+    const pending = controller.handleSettled(settled(), ctx);
+    finish(controller, ctx, compactCalls[0], 30_000);
+    await pending;
 
-    assert.equal(compactCalls.length, 1);
+    const sameLeaf = createFakeContext({ tokens: 150_000, leafId: "compact-1" });
+    await controller.handleSettled(settled(), sameLeaf.ctx);
+
+    assert.equal(sameLeaf.compactCalls.length, 0);
   });
 
-  it("fires again on a new leaf", async () => {
+  it("fires again on a new leaf once the context has grown", async () => {
     const { controller } = setup();
     const first = createFakeContext({ tokens: 150_000, leafId: "leaf-1" });
     const second = createFakeContext({ tokens: 150_000, leafId: "leaf-2" });
 
-    await controller.handleSettled(settled(), first.ctx);
-    first.compactCalls[0]?.onComplete?.({});
-    await controller.handleSettled(settled(), second.ctx);
+    const pending = controller.handleSettled(settled(), first.ctx);
+    finish(controller, first.ctx, first.compactCalls[0], 30_000);
+    await pending;
+
+    const secondPending = controller.handleSettled(settled(), second.ctx);
 
     assert.equal(first.compactCalls.length, 1);
     assert.equal(second.compactCalls.length, 1);
+
+    finish(controller, second.ctx, second.compactCalls[0], 30_000);
+    await secondPending;
+  });
+
+  it("stays quiet when a compaction left the context above the threshold", async () => {
+    // Regression from the end-to-end run: with a threshold far below the size of
+    // the newest message, compaction keeps that tail and the context stays over
+    // the threshold. Firing again cannot free anything.
+    const { controller } = setup({ PI_OPTIMAL_COMPACTION_THRESHOLD: "22000" });
+    const options = { contextWindow: 131_072, maxTokens: 16_384 };
+
+    const first = createFakeContext({ ...options, tokens: 28_435, leafId: "leaf-1" });
+    const pending = controller.handleSettled(settled(), first.ctx);
+    finish(controller, first.ctx, first.compactCalls[0], 23_928);
+    await pending;
+    assert.equal(first.compactCalls.length, 1);
+
+    const nextTurn = createFakeContext({ ...options, tokens: 28_976, leafId: "leaf-2" });
+    await controller.handleSettled(settled(), nextTurn.ctx);
+    assert.equal(nextTurn.compactCalls.length, 0);
+
+    // Once the context has grown by a full reserve band, the policy acts again.
+    const grown = createFakeContext({ ...options, tokens: 52_312, leafId: "leaf-3" });
+    const grownPending = controller.handleSettled(settled(), grown.ctx);
+    assert.equal(grown.compactCalls.length, 1);
+    finish(controller, grown.ctx, grown.compactCalls[0], 40_000);
+    await grownPending;
   });
 
   it("stays quiet when usage tokens are unknown", async () => {
@@ -276,29 +345,38 @@ describe("agent_settled behaviour", () => {
     const above = createFakeContext({ tokens: 120_000 });
 
     await controller.handleSettled(settled(), below.ctx);
-    await controller.handleSettled(settled(), above.ctx);
+    const pending = controller.handleSettled(settled(), above.ctx);
 
     assert.equal(below.compactCalls.length, 0);
     assert.equal(above.compactCalls.length, 1);
+
+    finish(controller, above.ctx, above.compactCalls[0], 30_000);
+    await pending;
   });
 
   it("does not notify when no UI is available", async () => {
     const { controller } = setup();
     const { ctx, compactCalls, notifications } = createFakeContext({ tokens: 150_000, hasUI: false });
 
-    await controller.handleSettled(settled(), ctx);
+    const pending = controller.handleSettled(settled(), ctx);
 
     assert.equal(compactCalls.length, 1);
     assert.equal(notifications.length, 0);
+
+    finish(controller, ctx, compactCalls[0], 30_000);
+    await pending;
   });
 
   it("still compacts when the model has no output limit", async () => {
     const { controller } = setup();
     const { ctx, compactCalls } = createFakeContext({ tokens: 150_000, maxTokens: null });
 
-    await controller.handleSettled(settled(), ctx);
+    const pending = controller.handleSettled(settled(), ctx);
 
     assert.equal(compactCalls.length, 1);
+
+    finish(controller, ctx, compactCalls[0], 30_000);
+    await pending;
   });
 });
 
@@ -313,8 +391,9 @@ describe("failure handling", () => {
     const { controller } = setup();
     const { ctx, compactCalls, notifications } = createFakeContext({ tokens: 150_000 });
 
-    await controller.handleSettled(settled(), ctx);
+    const pending = controller.handleSettled(settled(), ctx);
     compactCalls[0]?.onError?.(new Error("provider exploded"));
+    await pending;
 
     assert.equal(controller.guard.inFlight, false);
     assert.match(notifications.at(-1)?.message ?? "", /provider exploded/);
@@ -325,23 +404,40 @@ describe("failure handling", () => {
     const { controller } = setup();
     const { ctx, compactCalls } = createFakeContext({ tokens: 150_000 });
 
-    await controller.handleSettled(settled(), ctx);
+    const first = controller.handleSettled(settled(), ctx);
     compactCalls[0]?.onError?.(new Error("boom"));
-    await controller.handleSettled(settled(), ctx);
+    await first;
 
+    const second = controller.handleSettled(settled(), ctx);
     assert.equal(compactCalls.length, 2);
+
+    finish(controller, ctx, compactCalls[1], 30_000);
+    await second;
   });
 
   it("releases the lock on session_compact_failed", async () => {
     const { controller } = setup();
-    const { ctx } = createFakeContext({ tokens: 150_000 });
+    const { ctx, compactCalls } = createFakeContext({ tokens: 150_000 });
 
-    await controller.handleSettled(settled(), ctx);
+    const pending = controller.handleSettled(settled(), ctx);
     assert.equal(controller.guard.inFlight, true);
 
     controller.handleCompactFailed(failed(), ctx);
-
     assert.equal(controller.guard.inFlight, false);
+
+    compactCalls[0]?.onError?.(new Error("nothing to compact"));
+    await pending;
+  });
+
+  it("does not remember a failed compaction as a growth baseline", async () => {
+    const { controller } = setup({ PI_OPTIMAL_COMPACTION_THRESHOLD: "22000" });
+    const { ctx, compactCalls } = createFakeContext({ tokens: 28_435, contextWindow: 131_072 });
+
+    const pending = controller.handleSettled(settled(), ctx);
+    compactCalls[0]?.onError?.(new Error("Nothing to compact (session too small)"));
+    await pending;
+
+    assert.equal(controller.guard.compactedTokens, null);
   });
 
   it("releases the lock when compact throws synchronously", async () => {
@@ -364,12 +460,29 @@ describe("session events", () => {
     const controller = createController(fake.api, {});
     const { ctx, compactCalls } = createFakeContext({ tokens: 150_000, leafId: "leaf-1" });
 
-    await controller.handleSettled(settled(), ctx);
-    controller.handleCompact(compacted("compact-1"), ctx);
+    const pending = controller.handleSettled(settled(), ctx);
+    finish(controller, ctx, compactCalls[0], 31_000);
 
     assert.equal(controller.guard.lastCompactLeafId, "compact-1");
+    assert.equal(controller.guard.compactedTokens, 31_000);
     assert.equal(controller.guard.inFlight, false);
     assert.equal(compactCalls.length, 1);
+
+    await pending;
+  });
+
+  it("keeps the compaction entry as the leaf after completion", async () => {
+    const fake = createFakePi();
+    const controller = createController(fake.api, {});
+    const { ctx, compactCalls } = createFakeContext({ tokens: 150_000, leafId: "leaf-1" });
+
+    const pending = controller.handleSettled(settled(), ctx);
+    // `session_compact` fires before `onComplete`; the pre-compaction leaf must
+    // not overwrite the compaction entry afterwards.
+    finish(controller, ctx, compactCalls[0], 31_000);
+    await pending;
+
+    assert.equal(controller.guard.lastCompactLeafId, "compact-1");
   });
 
   it("resets the guard on session switch", async () => {
@@ -377,13 +490,14 @@ describe("session events", () => {
     const controller = createController(fake.api, {});
     const { ctx, compactCalls } = createFakeContext({ tokens: 150_000, leafId: "leaf-1" });
 
-    await controller.handleSettled(settled(), ctx);
-    compactCalls[0]?.onComplete?.({});
-    assert.equal(controller.guard.lastCompactLeafId, "leaf-1");
+    const pending = controller.handleSettled(settled(), ctx);
+    finish(controller, ctx, compactCalls[0], 31_000);
+    await pending;
 
     controller.handleSwitch(switched(), ctx);
 
     assert.equal(controller.guard.lastCompactLeafId, null);
+    assert.equal(controller.guard.compactedTokens, null);
     assert.equal(controller.guard.inFlight, false);
   });
 });
@@ -445,8 +559,11 @@ describe("/compact-policy", () => {
     assert.equal(high.compactCalls.length, 0);
 
     const hot = createFakeContext({ tokens: 180_000 });
-    await controller.handleSettled(settled(), hot.ctx);
+    const pending = controller.handleSettled(settled(), hot.ctx);
     assert.equal(hot.compactCalls.length, 1);
+
+    finish(controller, hot.ctx, hot.compactCalls[0], 40_000);
+    await pending;
   });
 
   it("changes the threshold with a plain token count", async () => {

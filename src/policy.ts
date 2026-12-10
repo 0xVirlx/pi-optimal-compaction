@@ -286,7 +286,8 @@ export type SkipReason =
   | "unknown-usage"
   | "unavailable-window"
   | "below-threshold"
-  | "already-compacted";
+  | "already-compacted"
+  | "insufficient-growth";
 
 export interface GuardInput {
   /** Estimated context tokens, or `null` when unknown (typically right after a compaction). */
@@ -319,6 +320,7 @@ export class CompactionGuard {
   #enabled: boolean;
   #inFlight = false;
   #lastCompactLeafId: string | null = null;
+  #compactedTokens: number | null = null;
   #spec: ThresholdSpec | null;
   #specSource: SpecSource;
 
@@ -338,6 +340,11 @@ export class CompactionGuard {
 
   get lastCompactLeafId(): string | null {
     return this.#lastCompactLeafId;
+  }
+
+  /** Context size right after the last successful compaction, when known. */
+  get compactedTokens(): number | null {
+    return this.#compactedTokens;
   }
 
   get spec(): ThresholdSpec | null {
@@ -389,9 +396,24 @@ export class CompactionGuard {
     this.#inFlight = false;
   }
 
-  /** Clears the leaf and in-flight guards. Used on session switches. */
+  /**
+   * Records the context size a successful compaction left behind.
+   *
+   * A compaction cannot free anything when the newest message is itself larger
+   * than the threshold: the summary replaces older history only, so the retained
+   * tail stays in context and the next `agent_settled` still sits above the
+   * threshold. Without this baseline the extension would ask for another
+   * compaction after every turn and never make progress.
+   */
+  recordCompactedTokens(tokens: number | null | undefined): void {
+    this.#compactedTokens = isPositiveFinite(tokens) ? Math.floor(tokens) : null;
+    this.#inFlight = false;
+  }
+
+  /** Clears the leaf, growth and in-flight guards. Used on session switches. */
   reset(): void {
     this.#lastCompactLeafId = null;
+    this.#compactedTokens = null;
     this.#inFlight = false;
   }
 
@@ -426,6 +448,16 @@ export class CompactionGuard {
     }
     if (input.leafId !== null && input.leafId === this.#lastCompactLeafId) {
       return { compact: false, reason: "already-compacted", threshold };
+    }
+    // Require the context to grow by a full reserve band after a compaction.
+    // Otherwise the compaction that just ran could not free a meaningful amount
+    // of context (the retained tail dominates), and repeating it only burns a
+    // summary request per turn.
+    if (
+      this.#compactedTokens !== null &&
+      input.tokens < this.#compactedTokens + reserveTokens(input.maxTokens)
+    ) {
+      return { compact: false, reason: "insufficient-growth", threshold };
     }
 
     return { compact: true, threshold, tokens: input.tokens };

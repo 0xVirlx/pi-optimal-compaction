@@ -364,11 +364,48 @@ describe("CompactionGuard", () => {
   it("resets leaf and flight state", () => {
     const guard = new CompactionGuard();
     guard.markCompacted("leaf-1");
+    guard.recordCompactedTokens(50_000);
     guard.beginFlight();
     guard.reset();
     assert.equal(guard.lastCompactLeafId, null);
+    assert.equal(guard.compactedTokens, null);
     assert.equal(guard.inFlight, false);
     assert.equal(guard.evaluate(base).compact, true);
+  });
+
+  it("requires a reserve band of growth after a compaction", () => {
+    // Mirrors an aggressive override: a 22,000 threshold on a 128K window whose
+    // newest message is bigger than the threshold, so compaction leaves the
+    // context above it.
+    const guard = new CompactionGuard({ spec: { kind: "tokens", tokens: 22_000 } });
+    const narrow = { ...base, contextWindow: 131_072, maxTokens: 16_384 };
+    guard.markCompacted("compact-1");
+    guard.recordCompactedTokens(23_928);
+
+    // 16,384 output limit + 12,000 safety keeps a 28,384 token band free.
+    const barelyGrown = guard.evaluate({ ...narrow, leafId: "leaf-2", tokens: 52_311 });
+    assert.equal(barelyGrown.compact, false);
+    if (!barelyGrown.compact) assert.equal(barelyGrown.reason, "insufficient-growth");
+
+    const grown = guard.evaluate({ ...narrow, leafId: "leaf-3", tokens: 52_312 });
+    assert.equal(grown.compact, true);
+  });
+
+  it("still compacts when the post-compaction size is unknown", () => {
+    const guard = new CompactionGuard();
+    guard.markCompacted("compact-1");
+    guard.recordCompactedTokens(undefined);
+
+    assert.equal(guard.compactedTokens, null);
+    assert.equal(guard.evaluate({ ...base, leafId: "leaf-2", tokens: 130_000 }).compact, true);
+  });
+
+  it("ignores an unusable post-compaction size", () => {
+    const guard = new CompactionGuard();
+    guard.recordCompactedTokens(0);
+    assert.equal(guard.compactedTokens, null);
+    guard.recordCompactedTokens(Number.NaN);
+    assert.equal(guard.compactedTokens, null);
   });
 
   it("tracks where the active spec came from", () => {

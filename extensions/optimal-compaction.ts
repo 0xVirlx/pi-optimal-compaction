@@ -115,7 +115,6 @@ export function createController(
 
     if (!decision.compact) return;
 
-    const leafId = ctx.sessionManager.getLeafId();
     guard.beginFlight();
 
     if (ctx.hasUI) {
@@ -125,25 +124,37 @@ export function createController(
       );
     }
 
-    try {
-      ctx.compact({
-        onComplete: () => {
-          guard.markCompacted(leafId);
-        },
-        onError: (error: Error) => {
-          guard.endFlight();
-          if (ctx.hasUI) {
-            ctx.ui.notify(`Compaction failed: ${error.message}`, "error");
-          }
-        },
-      });
-    } catch (error) {
-      guard.endFlight();
-      if (ctx.hasUI) {
-        const message = error instanceof Error ? error.message : String(error);
-        ctx.ui.notify(`Compaction failed: ${message}`, "error");
+    // `ctx.compact()` is fire-and-forget in Pi, so the promise it starts would
+    // outlive this handler. Pi awaits handler promises before it emits
+    // `agent_settled`, so holding it here means the compaction finishes before
+    // Pi reports the run as settled: in `print`/`json` mode Pi no longer exits
+    // mid-compaction, and a client that prompts on `agent_settled` never hits
+    // "Cannot submit a prompt while compaction is in progress".
+    await new Promise<void>((resolve) => {
+      const fail = (message: string) => {
+        guard.endFlight();
+        if (ctx.hasUI) {
+          ctx.ui.notify(`Compaction failed: ${message}`, "error");
+        }
+        resolve();
+      };
+
+      try {
+        ctx.compact({
+          onComplete: (result) => {
+            // Never record the leaf here: `session_compact` has already recorded
+            // the compaction entry, and the pre-compaction leaf is stale by now.
+            guard.recordCompactedTokens(result?.estimatedTokensAfter);
+            resolve();
+          },
+          onError: (error: Error) => {
+            fail(error.message);
+          },
+        });
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error));
       }
-    }
+    });
   }
 
   function handleCompact(event: SessionCompactEvent, _ctx: ExtensionContext): void {

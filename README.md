@@ -204,12 +204,29 @@ A compaction is requested only when *every* one of these holds:
 - the run was not aborted,
 - the agent is idle,
 - no compaction is already in flight,
-- the current leaf has not already been compacted.
+- the current leaf has not already been compacted,
+- the context has grown by at least a reserve band since the last compaction.
+
+The handler holds its promise until the compaction finishes, because
+`ctx.compact()` itself returns immediately. Pi awaits handler promises before it
+emits `agent_settled`, so waiting there is what makes the compaction land before
+Pi reports the run as settled — in `-p`/`--mode json` runs, and for any client
+that sends the next prompt on `agent_settled`.
+
+The growth condition exists because compaction always keeps the most recent
+messages. If the newest message is itself larger than the threshold, the
+compaction frees nothing, the context stays over the threshold, and asking again
+on the next turn would burn a summarisation request per turn without ever making
+progress. The last successful compaction's `estimatedTokensAfter` is the
+baseline; the next one needs `max(maxTokens + 12,000, 16,385)` more tokens than
+that. On the shipped curve this never binds, because the threshold is already
+above that band.
 
 `onError` and Pi's `session_compact_failed` both release the in-flight lock
-without recording the leaf, so a failed compaction is retried rather than
-suppressed. `session_compact` records the new compaction entry as the last
-compacted leaf. `session_before_switch` clears the leaf and lock state.
+without recording the leaf or the baseline, so a failed compaction is retried
+rather than suppressed. `session_compact` records the new compaction entry as the
+last compacted leaf. `session_before_switch` clears the leaf, the baseline and
+the lock.
 
 ## `maxTokens` for local reasoning models
 
@@ -235,7 +252,7 @@ Two failure modes worth knowing:
 
 ## Verification
 
-`npm test` runs 71 tests on the native Node test runner, with no test framework
+`npm test` runs 78 tests on the native Node test runner, with no test framework
 dependency:
 
 - **Tier and guard invariants** across 32K, 64K, 128K, 131072, 200K, 262144,
@@ -246,12 +263,14 @@ dependency:
   plain integers, plus rejection of `0%`, `101%`, `-5`, `1e5`, `95kb`, empty
   input and garbage.
 - **Guard behaviour**: unknown usage, below threshold, aborted, not idle,
-  disabled, in flight, same leaf twice, and lock release after failure.
+  disabled, in flight, same leaf twice, insufficient growth after a compaction,
+  and lock release after failure.
 - **Extension wiring** against a simulated `ExtensionAPI` and `ExtensionContext`:
-  fires exactly once when the threshold is crossed, does not re-fire on the same
-  leaf or while in flight, retries the same leaf after `onError`, releases the
-  lock when `ctx.compact` throws synchronously, and honours `off`, `60%`, `500k`,
-  `380000` and `reset` at runtime.
+  fires exactly once when the threshold is crossed, keeps the settled handler
+  open until `onComplete`, does not re-fire on the same leaf, while in flight, or
+  when the context has not grown since the last compaction, retries the same leaf
+  after `onError`, releases the lock when `ctx.compact` throws synchronously, and
+  honours `off`, `60%`, `500k`, `380000` and `reset` at runtime.
 
 ### Loaded by Pi 1.8.0
 
@@ -272,11 +291,57 @@ Verified against the real `pi` 1.8.0 binary, not only unit tests:
 
 ### End-to-end trace
 
-Not yet recorded. The remaining step is a live session in Pi 1.8.0 that crosses
-the threshold and produces a real compaction, with the resulting transcript
-pasted here. Until that runs, the claim this README makes is limited to what is
-listed above: the policy is exhaustively tested and the extension loads and
-registers cleanly in Pi 1.8.0.
+Recorded with the real `pi` 1.8.0 binary in RPC mode against a local 128K
+reasoning model (`contextWindow: 131072`, `maxTokens: 16384`, reasoning enabled),
+with `--thinking medium` and a session directory outside the normal one. The
+policy was pinned to `PI_OPTIMAL_COMPACTION_THRESHOLD=22000` so that a compaction
+can only come from this extension: Pi's own trigger for that model sits at
+`131072 - 16384 = 114688`, roughly four times higher.
+
+Three turns, in order:
+
+| Turn | Context at settle | Compaction |
+|---|---|---|
+| 1. short briefing | 1,546 tokens | none (below the threshold) |
+| 2. 26,506-token runbook prompt and answer | 28,621 tokens | one, requested by the extension |
+| 3. short follow-up | 29,035 tokens | none |
+
+What the run produced:
+
+- A `Context 28,621 past 22,000; compacting` notification, then a
+  `compaction_start` with `reason: "manual"` — the value Pi uses for a compaction
+  requested by code — and a `compaction_end` with a result and no error.
+- Exactly one `"type": "compaction"` entry in the session file:
+  `tokensBefore: 28621`, `firstKeptEntryId` set, summary of 1,806 characters
+  (257 words), `estimatedTokensAfter: 23984`, no `errorMessage`, not aborted.
+- No `stopReason: "length"` anywhere in the session. All three assistant messages
+  ended with `stop`.
+- Exactly one compaction for the whole session. Turn 3 was still above the
+  22,000-token threshold and the extension declined to compact again: the newest
+  message was larger than the threshold, so a second compaction could not have
+  freed anything.
+
+The follow-up turn is what shows the summary did its job. It asked for two
+identifiers that appeared only in the briefing that was summarized away — an
+audit reference and a cohort id, neither of which occurs anywhere in the
+26,506-token prompt. The model answered both correctly from the compacted
+context.
+
+### Compaction finishes before Pi reports the run as settled
+
+`ctx.compact()` returns as soon as the compaction starts, so a handler that does
+not wait lets `agent_settled` fire while the compaction it just asked for is
+still running. In `-p`/`--mode json` runs that is destructive: Pi disposes the
+runtime once the prompt settles. The same session that compacted at 28,621 tokens
+exited with code 1, never emitted `compaction_end`, and left zero compaction
+entries on disk.
+
+The handler now holds its promise until `onComplete`/`onError`, which Pi awaits
+before emitting `agent_settled`. Re-running the same session with the fixed
+handler put `compaction_end` before `agent_settled`, exited 0, and persisted the
+compaction entry. It also removes the race for RPC clients that send their next
+prompt on `agent_settled`, which would otherwise hit `Cannot submit a prompt while
+compaction is in progress`.
 
 ## Development
 
