@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  CURVE_ANCHORS,
   CompactionGuard,
   DEFAULT_MAX_TOKENS,
   LARGE_WINDOW_CEILING,
@@ -17,7 +18,6 @@ import {
   parseThresholdSpec,
   reserveTokens,
   resolveThreshold,
-  tierFor,
 } from "../src/policy.ts";
 
 const WINDOWS = [
@@ -30,46 +30,53 @@ function thresholdFor(contextWindow: number, maxTokens = DEFAULT_MAX_TOKENS): nu
   return threshold;
 }
 
-describe("tier curve", () => {
-  it("maps window sizes to the expected tier", () => {
-    assert.equal(tierFor(32_000)?.ratio, 0.65);
-    assert.equal(tierFor(64_000)?.ratio, 0.65);
-    assert.equal(tierFor(64_001)?.ratio, 0.72);
-    assert.equal(tierFor(128_000)?.ratio, 0.72);
-    assert.equal(tierFor(160_000)?.ratio, 0.72);
-    assert.equal(tierFor(160_001)?.ratio, 0.65);
-    assert.equal(tierFor(262_144)?.ratio, 0.65);
-    assert.equal(tierFor(320_001)?.ratio, 0.55);
-    assert.equal(tierFor(512_000)?.ratio, 0.55);
-    assert.equal(tierFor(600_001), undefined);
+describe("monotonic anchor curve", () => {
+  it("hits every anchor point exactly", () => {
+    for (const anchor of CURVE_ANCHORS) {
+      if (anchor.window <= MIN_THRESHOLD) continue;
+      assert.equal(idealThreshold({ contextWindow: anchor.window }), anchor.threshold);
+    }
   });
 
-  it("uses the tier ratio at the exact tier boundaries", () => {
-    assert.equal(idealThreshold({ contextWindow: 64_000 }), 41_600);
-    assert.equal(idealThreshold({ contextWindow: 160_000 }), 115_200);
-    assert.equal(idealThreshold({ contextWindow: 320_000 }), 208_000);
-    assert.equal(idealThreshold({ contextWindow: 600_000 }), 330_000);
+  it("is strictly non-decreasing across every window size", () => {
+    let previous = 0;
+    const probes = [
+      4_097, 8_192, 16_384, 32_000, 32_768, 63_999, 64_000, 64_001, 96_000, 128_000, 131_072,
+      131_073, 160_000, 160_001, 199_999, 200_000, 200_001, 256_000, 262_144, 262_145, 320_000,
+      320_001, 399_999, 400_000, 400_001, 511_999, 512_000, 512_001, 600_000, 750_000, 1_000_000,
+      1_048_576, 2_000_000,
+    ];
+    for (const window of probes) {
+      const threshold = idealThreshold({ contextWindow: window });
+      assert.ok(threshold !== undefined, `expected threshold for ${window}`);
+      assert.ok(
+        threshold >= previous,
+        `non-monotonic drop at ${window}: ${threshold} < ${previous}`,
+      );
+      previous = threshold;
+    }
   });
 
-  it("caps very large windows with a hard ceiling", () => {
+  it("caps large and multi-million windows at the global ceiling", () => {
+    assert.equal(idealThreshold({ contextWindow: 512_000 }), LARGE_WINDOW_CEILING);
     assert.equal(idealThreshold({ contextWindow: 1_000_000 }), LARGE_WINDOW_CEILING);
     assert.equal(idealThreshold({ contextWindow: 1_048_576 }), LARGE_WINDOW_CEILING);
     assert.equal(idealThreshold({ contextWindow: 2_000_000 }), LARGE_WINDOW_CEILING);
-    assert.equal(idealThreshold({ contextWindow: 700_000 }), 315_000);
   });
 });
 
 describe("computed thresholds", () => {
   it("matches the published figures", () => {
-    assert.equal(thresholdFor(131_072), 94_371);
-    assert.equal(thresholdFor(128_000), 92_160);
+    assert.equal(thresholdFor(64_000), 41_600);
+    assert.equal(thresholdFor(128_000), 91_954);
+    assert.equal(thresholdFor(131_072), 94_372);
     assert.equal(thresholdFor(200_000), 130_000);
-    assert.equal(thresholdFor(262_144), 170_393);
-    assert.equal(thresholdFor(400_000), 220_000);
-    assert.equal(thresholdFor(512_000), 281_600);
-    assert.equal(thresholdFor(1_000_000), 380_000);
-    assert.equal(thresholdFor(1_048_576), 380_000);
-    assert.equal(thresholdFor(2_000_000), 380_000);
+    assert.equal(thresholdFor(262_144), 157_286);
+    assert.equal(thresholdFor(400_000), 172_000);
+    assert.equal(thresholdFor(512_000), 180_000);
+    assert.equal(thresholdFor(1_000_000), 180_000);
+    assert.equal(thresholdFor(1_048_576), 180_000);
+    assert.equal(thresholdFor(2_000_000), 180_000);
   });
 
   it("keeps a 64K window on the 0.65 curve", () => {

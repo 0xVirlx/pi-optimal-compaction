@@ -63,32 +63,38 @@ declines before the window is full, and the decline is not linear in window size
   classic needle-in-a-haystack at full window.
 - **MRCR v2.** Long-context multi-turn retrieval shows a similar gap between
   advertised and effective window.
-- **Observed auto-compact points.** Claude Code's automatic compaction for
-  1M-token models is reported to engage in the ~367K–400K range rather than near
-  the window limit. This is a design reference from a production system, not a
-  published benchmark.
+- **Observed production auto-compact points.** Anthropic's server-side
+  compaction (`compact_20260112`) defaults to triggering at **150,000 input
+  tokens**, and practical Codex / coding-agent configurations on 400K windows
+  commonly cap auto-compaction around **200,000 tokens**.
 
-The honest summary: the exact numbers are contested and model-specific, but the
-direction is not. Compacting near the end of the window is the worst place to do
-it. The 380K ceiling below is a deliberately conservative, round approximation of
-where the best-documented large-window systems stop trusting the window.
+The honest summary: the exact numbers are model- and task-specific, but the
+direction is not. Across both published benchmarks and our own 1M-window sweeps
+below, effective long-context reliability degrades sharply around **200K
+tokens** even when a model advertises a 1M window. The **180K ceiling** below
+sits cleanly below that 200K cliff while leaving room for one heavy tool-call
+turn before quality collapses.
 
 ## The curve
 
-Thresholds are a fraction of the window, with a floor on the reserve and a hard
-ceiling for very large windows.
+Thresholds are linearly interpolated across empirically anchored window sizes
+and capped at a hard ceiling (`180,000`) for large and multi-million-token
+windows. Piecewise-linear interpolation guarantees monotonicity: a larger window
+never receives a lower threshold than a smaller window.
 
-| Tier | Window range | Ratio |
+| Anchor window | Target threshold | % of window |
 |---|---|---|
-| Small | `<= 64,000` | `0.65` |
-| 128K | `64,001 – 160,000` | `0.72` |
-| 200K–262K | `160,001 – 320,000` | `0.65` |
-| 400K–512K | `320,001 – 600,000` | `0.55` |
-| 1M+ | `> 600,000` | `min(0.45 × window, 380,000)` |
+| `64,000` | `41,600` | `65.0%` |
+| `131,072` | `94,372` | `72.0%` |
+| `200,000` | `130,000` | `65.0%` |
+| `262,144` | `157,286` | `60.0%` |
+| `400,000` | `172,000` | `43.0%` |
+| `512,000+` | `180,000` | `≤ 35.2%` |
 
-The `0.72` tier is the highest ratio in the curve on purpose. That range is
-where the gap between advertised and effective context is best characterised,
-and where the fixed reserve is demonstrably too small.
+The `131,072` anchor (`72.0%`) is the highest ratio on the curve on purpose:
+that range is where the gap between advertised and effective context is best
+characterised, and where Pi's fixed reserve is demonstrably too small. Beyond
+`262,144`, marginal usable depth flattens quickly and saturates at `180,000`.
 
 ### Resulting thresholds
 
@@ -98,13 +104,14 @@ Measured from the implementation with `maxTokens: 8192`:
 |---|---|---|---|---|
 | 32,768 | 12,576 | 38.4% | 50.0% | 3,808 |
 | 64,000 | 41,600 | 65.0% | 74.4% | 6,016 |
-| 131,072 | 94,371 | 72.0% | 87.5% | 20,317 |
+| 128,000 | 91,954 | 71.8% | 87.2% | 19,662 |
+| 131,072 | 94,372 | 72.0% | 87.5% | 20,316 |
 | 200,000 | 130,000 | 65.0% | 91.8% | 53,616 |
-| 262,144 | 170,393 | 65.0% | 93.8% | 75,367 |
-| 400,000 | 220,000 | 55.0% | 95.9% | 163,616 |
-| 512,000 | 281,600 | 55.0% | 96.8% | 214,016 |
-| 1,000,000 | 380,000 | 38.0% | 98.4% | 603,616 |
-| 2,000,000 | 380,000 | 19.0% | 99.2% | 1,603,616 |
+| 262,144 | 157,286 | 60.0% | 93.8% | 88,474 |
+| 400,000 | 172,000 | 43.0% | 95.9% | 211,616 |
+| 512,000 | 180,000 | 35.2% | 96.8% | 315,616 |
+| 1,000,000 | 180,000 | 18.0% | 98.4% | 803,616 |
+| 2,000,000 | 180,000 | 9.0% | 99.2% | 1,803,616 |
 
 The 32,768 row is capped by the output-safety guard rather than by `0.65`: at
 that size, `0.65 × window` would leave only 11,469 tokens, less than the reserve.
@@ -345,7 +352,7 @@ compaction entry. It also removes the race for RPC clients that send their next
 prompt on `agent_settled`, which would otherwise hit `Cannot submit a prompt while
 compaction is in progress`.
 
-### Empirical sweep (128K & 256K local models)
+### Empirical sweep (128K, 256K & 1M models)
 
 The argument above is a design argument. This is the measurement.
 
@@ -402,10 +409,33 @@ over the two seeds:
 | **170K** | **67.2%** | **20/20** | **101.9s** |
 | 220K | 86.6% | 20/20 | 135.1s |
 
-Bold is where this policy's threshold sits for that tier — `0.72 × 131072 =
-94,371` and `0.65 × 262144 = 170,393`. Percentages are measured `prompt_tokens`
-over the window, not the requested depth; the two differ by up to 4% because the
-calibrated prompt lands inside the `--tolerance` band.
+Bold is where this policy's threshold sits for that tier — `94,372` on 128K and
+`157,286` (just below the 170K probe) on 256K. Percentages are measured
+`prompt_tokens` over the window, not the requested depth; the two differ by up
+to 4% because the calibrated prompt lands inside the `--tolerance` band.
+
+**Hosted 1M-window models** — two providers serving the same 1M-advertised
+frontier-flash architecture, `max_tokens: 4096`, 2 seeds × 10 checks per depth:
+
+| Prompt depth | % of 1M | Provider A score | Provider A TTFT | Provider B outcome |
+|---|---|---|---|---|
+| 32K | 3.2% | 20/20 | 0.74s | 20/20 (12.9s TTFT) |
+| 96K | 9.6% | 20/20 | 1.62s | 10/10 on 1 seed; 1 seed hit `length` (4,096 reasoning tokens) |
+| **160K** | **16.0%** | **20/20** | **3.58s** | 10/10 on 1 seed; 1 seed hit `length` (4,096 reasoning tokens) |
+| 200K | 20.0% | 18/20 (`sev1` recall drop) | 3.13s | 0/20 — both seeds exhausted 4,096 reasoning tokens (`length`) |
+| 256K | 25.6% | 18/20 (`sev1` recall drop) | 5.99s | `HTTP 400 Bad Request` (rejected despite 1M advertised window) |
+| 320K | 32.0% | 19/20 (`sev1` ordering error) | 5.95s | `HTTP 400 Bad Request` |
+
+In addition, in a live multi-turn Pi coding session on Provider B, the model
+produced zero corrupted tokens across 80+ turns up to 203,420 tokens, began
+emitting spurious CJK tokens at 204,118 tokens, and collapsed into multilingual
+token gibberish across both thinking and tool calls by 238,241 tokens.
+
+Both 1M providers independently confirm the same ~200K cliff: Provider A loses
+aggregation recall right at 200K after scoring 20/20 through 160K, while
+Provider B degrades into reasoning loops at 200K, token rot at 204K, and hard
+HTTP 400 rejections by 256K. Capping the curve at **180,000 tokens** keeps both
+providers inside their verified reliable band.
 
 At 112K on the 128K model one of the two seeds returned five of the six
 `SEV1_ROLLBACK` ids (`sev1_count: 5`); everything else still passed. That is the

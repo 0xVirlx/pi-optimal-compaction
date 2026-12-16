@@ -29,11 +29,15 @@ export const MIN_THRESHOLD = 4_096;
 /** Assumed output limit when the model does not report one. */
 export const DEFAULT_MAX_TOKENS = 8_192;
 
-/** Hard ceiling for multi-million-token windows. */
-export const LARGE_WINDOW_CEILING = 380_000;
-
-/** Ratio applied above the largest explicit tier. */
-export const LARGE_WINDOW_RATIO = 0.45;
+/**
+ * Hard ceiling for large and multi-million-token windows.
+ *
+ * Empirically anchored below the ~200K degradation cliff observed across
+ * long-context benchmarks (Chroma Context Rot, RULER, NoLiMa, MRCR v2) and
+ * measured 1M-window sweeps (where aggregation recall drops at 200K and
+ * upstream KV/attention rot sets in around 204K).
+ */
+export const LARGE_WINDOW_CEILING = 180_000;
 
 export interface ThresholdContext {
   /** Total context window of the active model, in tokens. */
@@ -42,24 +46,32 @@ export interface ThresholdContext {
   maxTokens?: number | null;
 }
 
-export interface Tier {
-  /** Inclusive upper bound of the tier. */
-  readonly maxWindow: number;
-  /** Fraction of the window used as the target threshold. */
-  readonly ratio: number;
+export interface CurveAnchor {
+  /** Context window size in tokens. */
+  readonly window: number;
+  /** Target compaction threshold in tokens at this window size. */
+  readonly threshold: number;
 }
 
 /**
- * Empirical tier curve. Quality degrades well before a window is full, and the
- * degradation is not linear in window size: long-context attention spreads
- * thinner as the window grows, so larger windows need proportionally more
- * headroom, not less.
+ * Empirically anchored piecewise-linear curve.
+ *
+ * Quality degrades well before a window is full, and the degradation is
+ * sublinear in window size: attention spreads thinner as prompts grow, so
+ * larger windows earn diminishing marginal usable depth and saturate at
+ * `LARGE_WINDOW_CEILING`.
+ *
+ * Piecewise-linear interpolation guarantees monotonicity: a larger window
+ * never receives a lower threshold than a smaller window.
  */
-export const TIERS: readonly Tier[] = [
-  { maxWindow: 64_000, ratio: 0.65 },
-  { maxWindow: 160_000, ratio: 0.72 },
-  { maxWindow: 320_000, ratio: 0.65 },
-  { maxWindow: 600_000, ratio: 0.55 },
+export const CURVE_ANCHORS: readonly CurveAnchor[] = [
+  { window: 0, threshold: 0 },
+  { window: 64_000, threshold: 41_600 }, // 65.0%
+  { window: 131_072, threshold: 94_372 }, // 72.0%
+  { window: 200_000, threshold: 130_000 }, // 65.0%
+  { window: 262_144, threshold: 157_286 }, // 60.0%
+  { window: 400_000, threshold: 172_000 }, // 43.0%
+  { window: 512_000, threshold: LARGE_WINDOW_CEILING }, // 35.2%
 ];
 
 function isPositiveFinite(value: number | null | undefined): value is number {
@@ -95,24 +107,26 @@ export function maxSafeThreshold(context: ThresholdContext): number | undefined 
   return Math.floor(context.contextWindow) - reserveTokens(context.maxTokens);
 }
 
-/** Returns the tier matching a window size, or `undefined` above the last tier. */
-export function tierFor(contextWindow: number): Tier | undefined {
-  return TIERS.find((tier) => contextWindow <= tier.maxWindow);
-}
-
 /**
- * Unconstrained target threshold for a window: the tier ratio, or the capped
- * ratio for very large windows.
+ * Unconstrained target threshold for a window, interpolated monotonically
+ * across `CURVE_ANCHORS` and capped at `LARGE_WINDOW_CEILING`.
  */
 export function idealThreshold(context: ThresholdContext): number | undefined {
   if (!isPositiveFinite(context.contextWindow)) return undefined;
   const window = Math.floor(context.contextWindow);
   if (window <= MIN_THRESHOLD) return undefined;
 
-  const tier = tierFor(window);
-  if (tier) return Math.floor(window * tier.ratio);
+  for (let i = 1; i < CURVE_ANCHORS.length; i += 1) {
+    const lo = CURVE_ANCHORS[i - 1]!;
+    const hi = CURVE_ANCHORS[i]!;
+    if (window <= hi.window) {
+      const span = hi.window - lo.window;
+      const delta = hi.threshold - lo.threshold;
+      return Math.floor(lo.threshold + (delta * (window - lo.window)) / span);
+    }
+  }
 
-  return Math.min(Math.floor(window * LARGE_WINDOW_RATIO), LARGE_WINDOW_CEILING);
+  return LARGE_WINDOW_CEILING;
 }
 
 /**
