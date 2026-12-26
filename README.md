@@ -71,9 +71,9 @@ declines before the window is full, and the decline is not linear in window size
 The honest summary: the exact numbers are model- and task-specific, but the
 direction is not. Across both published benchmarks and our own 1M-window sweeps
 below, effective long-context reliability degrades sharply around **200K
-tokens** even when a model advertises a 1M window. The **180K ceiling** below
-sits cleanly below that 200K cliff while leaving room for one heavy tool-call
-turn before quality collapses.
+tokens** even when a model advertises a 1M window. The current policy therefore
+compacts at **80% of the declared context window**, which keeps a 1M-class
+session from waiting until the window is nearly full.
 
 ## The 80% target
 
@@ -146,7 +146,7 @@ Reload with `/reload` after installing either way.
 | `/compact-policy status` | Current threshold, its source, and live usage |
 | `/compact-policy off` | Disable for this session |
 | `/compact-policy on` | Re-enable |
-| `/compact-policy reset` | Drop the session override, back to the curve |
+| `/compact-policy reset` | Drop the session override, back to the 80% window target |
 | `/compact-policy 60%` | Pin to 60% of the active window |
 | `/compact-policy 95k` | Pin to 95,000 tokens |
 | `/compact-policy 380000` | Pin to 380,000 tokens |
@@ -447,7 +447,7 @@ Requires Node 22.18 or newer for un-flagged TypeScript execution. No build step,
 no bundler; Pi loads the TypeScript source directly through jiti.
 
 ```text
-src/policy.ts                       threshold curve, guards, override parsing, state machine
+src/policy.ts                       window threshold, guards, override parsing, state machine
 extensions/optimal-compaction.ts    Pi wiring: events, command, notifications
 test/policy.test.ts                 policy and guard behaviour
 test/extension.test.ts              extension behaviour against a simulated Pi
