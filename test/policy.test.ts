@@ -14,7 +14,6 @@ import {
   maxSafeThreshold,
   parseEnvConfig,
   parseThresholdSpec,
-  reserveTokens,
   resolveThreshold,
 } from "../src/policy.ts";
 
