@@ -2,13 +2,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
-  CURVE_ANCHORS,
   CompactionGuard,
   DEFAULT_MAX_TOKENS,
-  LARGE_WINDOW_CEILING,
   MIN_THRESHOLD,
   NATIVE_RESERVE,
-  SYSTEM_SAFETY,
+  TARGET_PERCENT,
   clampThreshold,
   computeThreshold,
   effectiveMaxTokens,
@@ -30,11 +28,11 @@ function thresholdFor(contextWindow: number, maxTokens = DEFAULT_MAX_TOKENS): nu
   return threshold;
 }
 
-describe("monotonic anchor curve", () => {
-  it("hits every anchor point exactly", () => {
-    for (const anchor of CURVE_ANCHORS) {
-      if (anchor.window <= MIN_THRESHOLD) continue;
-      assert.equal(idealThreshold({ contextWindow: anchor.window }), anchor.threshold);
+describe("window-percent target", () => {
+  it("is 80% of every usable window", () => {
+    for (const window of WINDOWS) {
+      if (window <= MIN_THRESHOLD) continue;
+      assert.equal(idealThreshold({ contextWindow: window }), Math.floor((window * TARGET_PERCENT) / 100));
     }
   });
 
@@ -57,36 +55,39 @@ describe("monotonic anchor curve", () => {
     }
   });
 
-  it("caps large and multi-million windows at the global ceiling", () => {
-    assert.equal(idealThreshold({ contextWindow: 512_000 }), LARGE_WINDOW_CEILING);
-    assert.equal(idealThreshold({ contextWindow: 1_000_000 }), LARGE_WINDOW_CEILING);
-    assert.equal(idealThreshold({ contextWindow: 1_048_576 }), LARGE_WINDOW_CEILING);
-    assert.equal(idealThreshold({ contextWindow: 2_000_000 }), LARGE_WINDOW_CEILING);
+  it("scales 1M-class windows instead of capping them", () => {
+    assert.equal(idealThreshold({ contextWindow: 1_000_000 }), 800_000);
+    assert.equal(idealThreshold({ contextWindow: 1_048_576 }), 838_860);
+    assert.equal(idealThreshold({ contextWindow: 2_000_000 }), 1_600_000);
   });
 });
 
 describe("computed thresholds", () => {
   it("matches the published figures", () => {
-    assert.equal(thresholdFor(64_000), 41_600);
-    assert.equal(thresholdFor(128_000), 91_954);
-    assert.equal(thresholdFor(131_072), 94_372);
-    assert.equal(thresholdFor(200_000), 130_000);
-    assert.equal(thresholdFor(262_144), 157_286);
-    assert.equal(thresholdFor(400_000), 172_000);
-    assert.equal(thresholdFor(512_000), 180_000);
-    assert.equal(thresholdFor(1_000_000), 180_000);
-    assert.equal(thresholdFor(1_048_576), 180_000);
-    assert.equal(thresholdFor(2_000_000), 180_000);
+    assert.equal(thresholdFor(64_000), 47_615);
+    assert.equal(thresholdFor(128_000), 102_400);
+    assert.equal(thresholdFor(131_072), 104_857);
+    assert.equal(thresholdFor(200_000), 160_000);
+    assert.equal(thresholdFor(262_144), 209_715);
+    assert.equal(thresholdFor(400_000), 320_000);
+    assert.equal(thresholdFor(512_000), 409_600);
+    assert.equal(thresholdFor(1_000_000), 800_000);
+    assert.equal(thresholdFor(1_048_576), 838_860);
+    assert.equal(thresholdFor(2_000_000), 1_600_000);
   });
 
-  it("keeps a 64K window on the 0.65 curve", () => {
-    assert.equal(thresholdFor(64_000), 41_600);
+  it("uses the same threshold for the same window", () => {
+    assert.equal(
+      computeThreshold({ contextWindow: 1_000_000, maxTokens: 384_000 }),
+      computeThreshold({ contextWindow: 1_000_000, maxTokens: 8_192 }),
+    );
+    assert.equal(computeThreshold({ contextWindow: 1_000_000 }), 800_000);
   });
 
-  it("falls back to the safety guard on small windows", () => {
-    // 0.65 * 32000 = 20800 leaves only 11200 tokens, below the reserve.
-    assert.equal(thresholdFor(32_000), 11_808);
-    assert.equal(32_000 - thresholdFor(32_000), reserveTokens(DEFAULT_MAX_TOKENS));
+  it("stays ahead of Pi's native trigger on small windows", () => {
+    // 80% of 32000 is later than window-16384, so the native cap wins.
+    assert.equal(thresholdFor(32_000), 32_000 - (NATIVE_RESERVE + 1));
+    assert.equal(thresholdFor(64_000), 64_000 - (NATIVE_RESERVE + 1));
   });
 
   it("never reaches Pi's native threshold", () => {
@@ -99,47 +100,15 @@ describe("computed thresholds", () => {
     }
   });
 
-  it("always leaves room for output plus the safety band", () => {
-    for (const contextWindow of WINDOWS) {
-      const threshold = thresholdFor(contextWindow);
-      assert.ok(
-        contextWindow - threshold >= DEFAULT_MAX_TOKENS + SYSTEM_SAFETY,
-        `${contextWindow} leaves only ${contextWindow - threshold}`,
-      );
-    }
-  });
-
-  it("honours heterogeneous output limits", () => {
-    for (const maxTokens of [1_024, 4_096, 8_192, 16_384, 32_768]) {
+  it("ignores the output limit when choosing the threshold", () => {
+    for (const maxTokens of [1_024, 4_096, 8_192, 16_384, 32_768, 384_000]) {
       for (const contextWindow of WINDOWS) {
-        // Only combinations where the output limit can actually fit the window.
-        if (maxTokens + SYSTEM_SAFETY > contextWindow - MIN_THRESHOLD) continue;
-        const threshold = thresholdFor(contextWindow, maxTokens);
-        assert.ok(
-          threshold < contextWindow - NATIVE_RESERVE,
-          `${contextWindow}/${maxTokens}: ${threshold} must be below ${contextWindow - NATIVE_RESERVE}`,
+        assert.equal(
+          computeThreshold({ contextWindow, maxTokens }),
+          computeThreshold({ contextWindow }),
         );
-        assert.ok(
-          contextWindow - threshold >= maxTokens + SYSTEM_SAFETY,
-          `${contextWindow}/${maxTokens} leaves only ${contextWindow - threshold}`,
-        );
-        assert.ok(threshold >= MIN_THRESHOLD);
       }
     }
-  });
-
-  it("stands down when the output limit cannot fit the window", () => {
-    // A 32K window cannot reserve a 64K output limit; no threshold is honest.
-    assert.equal(computeThreshold({ contextWindow: 32_000, maxTokens: 65_536 }), undefined);
-    assert.equal(computeThreshold({ contextWindow: 200_000, maxTokens: 200_000 }), undefined);
-    assert.equal(clampThreshold(1_000, { contextWindow: 32_000, maxTokens: 65_536 }), undefined);
-  });
-
-  it("does not raise the threshold for a tiny output limit", () => {
-    // A model with a 1K output limit still keeps the 16384+1 native reserve.
-    const threshold = thresholdFor(32_000, 1_024);
-    assert.equal(threshold, 32_000 - (NATIVE_RESERVE + 1));
-    assert.ok(threshold < 32_000 - NATIVE_RESERVE);
   });
 
   it("returns undefined for unusable windows", () => {
@@ -162,7 +131,7 @@ describe("computed thresholds", () => {
 
   it("exposes the raw safety bound", () => {
     const bound = maxSafeThreshold({ contextWindow: 131_072, maxTokens: 8_192 });
-    assert.equal(bound, 131_072 - (8_192 + SYSTEM_SAFETY));
+    assert.equal(bound, 131_072 - (NATIVE_RESERVE + 1));
     assert.equal(maxSafeThreshold({ contextWindow: Number.NaN }), undefined);
   });
 });
@@ -214,11 +183,11 @@ describe("resolveThreshold", () => {
   const context = { contextWindow: 200_000, maxTokens: 8_192 };
 
   it("falls back to the curve without a spec", () => {
-    assert.equal(resolveThreshold(context), 130_000);
-    assert.equal(resolveThreshold(context, null), 130_000);
-    assert.equal(resolveThreshold(context, { kind: "reset" }), 130_000);
-    assert.equal(resolveThreshold(context, { kind: "on" }), 130_000);
-    assert.equal(resolveThreshold(context, { kind: "status" }), 130_000);
+    assert.equal(resolveThreshold(context), 160_000);
+    assert.equal(resolveThreshold(context, null), 160_000);
+    assert.equal(resolveThreshold(context, { kind: "reset" }), 160_000);
+    assert.equal(resolveThreshold(context, { kind: "on" }), 160_000);
+    assert.equal(resolveThreshold(context, { kind: "status" }), 160_000);
   });
 
   it("returns undefined when off", () => {
@@ -233,11 +202,11 @@ describe("resolveThreshold", () => {
     assert.equal(resolveThreshold(context, { kind: "percent", percent: 60 }), 120_000);
   });
 
-  it("clamps overrides with the output-safety guard", () => {
-    // 200000 - (8192 + 12000) = 179808
-    assert.equal(resolveThreshold(context, { kind: "tokens", tokens: 999_999 }), 179_808);
-    assert.equal(resolveThreshold(context, { kind: "tokens", tokens: 199_999 }), 179_808);
-    assert.equal(resolveThreshold(context, { kind: "percent", percent: 99 }), 179_808);
+  it("clamps overrides so they still beat Pi's native trigger", () => {
+    // 200000 - (16384 + 1) = 183615
+    assert.equal(resolveThreshold(context, { kind: "tokens", tokens: 999_999 }), 183_615);
+    assert.equal(resolveThreshold(context, { kind: "tokens", tokens: 199_999 }), 183_615);
+    assert.equal(resolveThreshold(context, { kind: "percent", percent: 99 }), 183_615);
   });
 
   it("floors tiny overrides", () => {
@@ -294,17 +263,17 @@ describe("CompactionGuard", () => {
 
   it("triggers above the threshold", () => {
     const guard = new CompactionGuard();
-    const decision = guard.evaluate({ ...base, tokens: 130_000 });
+    const decision = guard.evaluate({ ...base, tokens: 160_000 });
     assert.equal(decision.compact, true);
     if (decision.compact) {
-      assert.equal(decision.threshold, 130_000);
-      assert.equal(decision.tokens, 130_000);
+      assert.equal(decision.threshold, 160_000);
+      assert.equal(decision.tokens, 160_000);
     }
   });
 
   it("stays quiet below the threshold", () => {
     const guard = new CompactionGuard();
-    const decision = guard.evaluate({ ...base, tokens: 129_999 });
+    const decision = guard.evaluate({ ...base, tokens: 159_999 });
     assert.equal(decision.compact, false);
     if (!decision.compact) assert.equal(decision.reason, "below-threshold");
   });
@@ -389,12 +358,12 @@ describe("CompactionGuard", () => {
     guard.markCompacted("compact-1");
     guard.recordCompactedTokens(23_928);
 
-    // 16,384 output limit + 12,000 safety keeps a 28,384 token band free.
-    const barelyGrown = guard.evaluate({ ...narrow, leafId: "leaf-2", tokens: 52_311 });
+    // 20% of 131072 is a 26,214 token band: 23,928 + 26,214 = 50,142.
+    const barelyGrown = guard.evaluate({ ...narrow, leafId: "leaf-2", tokens: 50_141 });
     assert.equal(barelyGrown.compact, false);
     if (!barelyGrown.compact) assert.equal(barelyGrown.reason, "insufficient-growth");
 
-    const grown = guard.evaluate({ ...narrow, leafId: "leaf-3", tokens: 52_312 });
+    const grown = guard.evaluate({ ...narrow, leafId: "leaf-3", tokens: 50_142 });
     assert.equal(grown.compact, true);
   });
 
@@ -404,7 +373,7 @@ describe("CompactionGuard", () => {
     guard.recordCompactedTokens(undefined);
 
     assert.equal(guard.compactedTokens, null);
-    assert.equal(guard.evaluate({ ...base, leafId: "leaf-2", tokens: 130_000 }).compact, true);
+    assert.equal(guard.evaluate({ ...base, leafId: "leaf-2", tokens: 160_000 }).compact, true);
   });
 
   it("ignores an unusable post-compaction size", () => {
@@ -426,7 +395,7 @@ describe("CompactionGuard", () => {
 
     guard.resetSpec();
     assert.equal(guard.specSource, "curve");
-    assert.equal(guard.thresholdFor({ contextWindow: 200_000 }), 130_000);
+    assert.equal(guard.thresholdFor({ contextWindow: 200_000 }), 160_000);
   });
 
   it("reports an unavailable window instead of guessing", () => {

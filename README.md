@@ -9,8 +9,8 @@ and it means most of the conversation is spent in the range where long-context
 quality has already degraded.
 
 This extension watches `agent_settled` — after a run has fully finished, never
-mid-turn — and requests compaction once the context crosses a window-aware
-threshold.
+mid-turn — and requests compaction once the context crosses 80% of the declared
+context window. The same window always gets the same threshold.
 
 ## The problem
 
@@ -75,70 +75,41 @@ tokens** even when a model advertises a 1M window. The **180K ceiling** below
 sits cleanly below that 200K cliff while leaving room for one heavy tool-call
 turn before quality collapses.
 
-## The curve
+## The 80% target
 
-Thresholds are linearly interpolated across empirically anchored window sizes
-and capped at a hard ceiling (`180,000`) for large and multi-million-token
-windows. Piecewise-linear interpolation guarantees monotonicity: a larger window
-never receives a lower threshold than a smaller window.
-
-| Anchor window | Target threshold | % of window |
-|---|---|---|
-| `64,000` | `41,600` | `65.0%` |
-| `131,072` | `94,372` | `72.0%` |
-| `200,000` | `130,000` | `65.0%` |
-| `262,144` | `157,286` | `60.0%` |
-| `400,000` | `172,000` | `43.0%` |
-| `512,000+` | `180,000` | `≤ 35.2%` |
-
-The `131,072` anchor (`72.0%`) is the highest ratio on the curve on purpose:
-that range is where the gap between advertised and effective context is best
-characterised, and where Pi's fixed reserve is demonstrably too small. Beyond
-`262,144`, marginal usable depth flattens quickly and saturates at `180,000`.
+The threshold is 80% of the declared context window. A 1M window therefore
+aims at 800,000 tokens, and a 1,048,576 window aims at 838,860. Model id and
+`maxTokens` do not change that number. On windows small enough that 80% would
+land after Pi's native `window - 16384` trigger, the threshold stays one token
+ahead of Pi.
 
 ### Resulting thresholds
 
-Measured from the implementation with `maxTokens: 8192`:
-
 | Context window | Threshold | % of window | Pi's % | Extra headroom |
 |---|---|---|---|---|
-| 32,768 | 12,576 | 38.4% | 50.0% | 3,808 |
-| 64,000 | 41,600 | 65.0% | 74.4% | 6,016 |
-| 128,000 | 91,954 | 71.8% | 87.2% | 19,662 |
-| 131,072 | 94,372 | 72.0% | 87.5% | 20,316 |
-| 200,000 | 130,000 | 65.0% | 91.8% | 53,616 |
-| 262,144 | 157,286 | 60.0% | 93.8% | 88,474 |
-| 400,000 | 172,000 | 43.0% | 95.9% | 211,616 |
-| 512,000 | 180,000 | 35.2% | 96.8% | 315,616 |
-| 1,000,000 | 180,000 | 18.0% | 98.4% | 803,616 |
-| 2,000,000 | 180,000 | 9.0% | 99.2% | 1,803,616 |
+| 32,768 | 16,383 | 50.0% | 50.0% | 1 |
+| 64,000 | 47,615 | 74.4% | 74.4% | 1 |
+| 128,000 | 102,400 | 80.0% | 87.2% | 9,216 |
+| 131,072 | 104,857 | 80.0% | 87.5% | 9,831 |
+| 200,000 | 160,000 | 80.0% | 91.8% | 23,616 |
+| 262,144 | 209,715 | 80.0% | 93.8% | 36,045 |
+| 400,000 | 320,000 | 80.0% | 95.9% | 63,616 |
+| 512,000 | 409,600 | 80.0% | 96.8% | 86,016 |
+| 1,000,000 | 800,000 | 80.0% | 98.4% | 183,616 |
+| 2,000,000 | 1,600,000 | 80.0% | 99.2% | 383,616 |
 
-The 32,768 row is capped by the output-safety guard rather than by `0.65`: at
-that size, `0.65 × window` would leave only 11,469 tokens, less than the reserve.
+## Native-trigger guard
 
-## Output-safety guard
-
-Every threshold, including explicit overrides, is clamped so it never claims
-more of the window than is safe:
+Every threshold, including explicit overrides, stays strictly below Pi's own
+trigger:
 
 ```text
-reserve       = max(maxTokens + 12,000, 16,384 + 1)
-max threshold = contextWindow - reserve
-final         = max(4,096, min(curve target, max threshold))
+max threshold = contextWindow - (16,384 + 1)
+final         = max(4,096, min(80% of window, max threshold))
 ```
 
-Three things this buys:
-
-1. **Never later than Pi.** The `+1` keeps the tuned threshold strictly below
-   Pi's own `contextWindow - 16384`, so this policy always fires first and the
-   two never race.
-2. **Never starves the next turn.** `maxTokens + 12,000` covers the model's full
-   output budget plus a fixed band for system prompt, tool schemas and incoming
-   tool results.
-3. **Never guesses.** If a model declares an output limit too large for its own
-   window (`maxTokens` exceeding what the window can reserve), no threshold can
-   satisfy the guard. The extension stands down and lets Pi's native compaction
-   handle it, rather than firing a threshold that guarantees a truncated turn.
+The `+1` keeps this policy ahead of Pi's `contextWindow - 16384`, so the two
+never race. The output limit of the active model is not part of the threshold.
 
 ## Install
 
@@ -180,8 +151,8 @@ Reload with `/reload` after installing either way.
 | `/compact-policy 95k` | Pin to 95,000 tokens |
 | `/compact-policy 380000` | Pin to 380,000 tokens |
 
-Explicit values are clamped by the same output-safety guard, so
-`/compact-policy 500k` on a 200,000-token window resolves to 179,808 and the
+Explicit values are clamped so they still beat Pi's native trigger, so
+`/compact-policy 500k` on a 200,000-token window resolves to 183,615 and the
 status line reports the clamped value.
 
 A percentage override is resolved against the active model's window at the time
@@ -227,9 +198,8 @@ messages. If the newest message is itself larger than the threshold, the
 compaction frees nothing, the context stays over the threshold, and asking again
 on the next turn would burn a summarisation request per turn without ever making
 progress. The last successful compaction's `estimatedTokensAfter` is the
-baseline; the next one needs `max(maxTokens + 12,000, 16,385)` more tokens than
-that. On the shipped curve this never binds, because the threshold is already
-above that band.
+baseline; the next one needs `max(20% of the window, 16,385)` more tokens than
+that.
 
 `onError` and Pi's `session_compact_failed` both release the in-flight lock
 without recording the leaf or the baseline, so a failed compaction is retried
@@ -248,26 +218,20 @@ Pi's model catalogue sets `max-out` per model; check the effective value with
 output. For a reasoning model that thinks for thousands of tokens before
 answering, that is the budget the whole turn shares — visible output plus hidden
 reasoning. If your backend allows it, raise the limit at the provider or model
-definition. The threshold guard reads `ctx.model.maxTokens` and adapts
-automatically; it does not assume a value.
-
-Two failure modes worth knowing:
-
-- **Output limit larger than the window.** The extension stands down (see the
-  output-safety guard). That is a model configuration error, not a policy bug.
-- **A backend that ignores the requested limit** and streams far more than
-  `maxTokens`. The guard cannot see that; the extra tokens arrive as context on
-  the next turn, which is the case proactive compaction handles best.
+definition. The compaction threshold does not read `maxTokens`: it uses only
+the declared context window. A backend that ignores the requested output limit
+still shows up as extra context on the next turn, which is the case proactive
+compaction handles.
 
 ## Verification
 
-`npm test` runs 78 tests on the native Node test runner, with no test framework
+`npm test` runs 75 tests on the native Node test runner, with no test framework
 dependency:
 
-- **Tier and guard invariants** across 32K, 64K, 128K, 131072, 200K, 262144,
-  400K, 512K, 1M, 1,048,576 and 2M windows: the threshold is strictly below
-  `contextWindow - 16384` in every case, and always leaves at least
-  `maxTokens + 12,000` free. Repeated across output limits from 1,024 to 32,768.
+- **Window and guard invariants** across 32K, 64K, 128K, 131072, 200K, 262144,
+  400K, 512K, 1M, 1,048,576 and 2M windows: the threshold is 80% of the window
+  and strictly below `contextWindow - 16384`. The same window keeps the same
+  threshold across output limits from 1,024 to 384,000.
 - **Override parsing**: `off`, `on`, `reset`, `status`, `65%`, `95k`, `1.5k`,
   plain integers, plus rejection of `0%`, `101%`, `-5`, `1e5`, `95kb`, empty
   input and garbage.
@@ -434,8 +398,9 @@ token gibberish across both thinking and tool calls by 238,241 tokens.
 Both 1M providers independently confirm the same ~200K cliff: Provider A loses
 aggregation recall right at 200K after scoring 20/20 through 160K, while
 Provider B degrades into reasoning loops at 200K, token rot at 204K, and hard
-HTTP 400 rejections by 256K. Capping the curve at **180,000 tokens** keeps both
-providers inside their verified reliable band.
+HTTP 400 rejections by 256K. Those measurements argued for compacting well
+before the advertised window is full. The current policy uses 80% of the
+declared window instead of a fixed 180,000-token ceiling.
 
 At 112K on the 128K model one of the two seeds returned five of the six
 `SEV1_ROLLBACK` ids (`sev1_count: 5`); everything else still passed. That is the

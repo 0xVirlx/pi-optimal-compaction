@@ -30,49 +30,20 @@ export const MIN_THRESHOLD = 4_096;
 export const DEFAULT_MAX_TOKENS = 8_192;
 
 /**
- * Hard ceiling for large and multi-million-token windows.
+ * Target fill of the declared context window.
  *
- * Empirically anchored below the ~200K degradation cliff observed across
- * long-context benchmarks (Chroma Context Rot, RULER, NoLiMa, MRCR v2) and
- * measured 1M-window sweeps (where aggregation recall drops at 200K and
- * upstream KV/attention rot sets in around 204K).
+ * 80% leaves a fifth of the window free. The same window always gets the same
+ * threshold, regardless of model id or output limit.
  */
-export const LARGE_WINDOW_CEILING = 180_000;
+export const TARGET_PERCENT = 80;
 
 export interface ThresholdContext {
   /** Total context window of the active model, in tokens. */
   contextWindow: number;
-  /** Output limit of the active model. Falls back to `DEFAULT_MAX_TOKENS`. */
+  /** Ignored: kept so existing callers can still pass the model object. */
   maxTokens?: number | null;
 }
 
-export interface CurveAnchor {
-  /** Context window size in tokens. */
-  readonly window: number;
-  /** Target compaction threshold in tokens at this window size. */
-  readonly threshold: number;
-}
-
-/**
- * Empirically anchored piecewise-linear curve.
- *
- * Quality degrades well before a window is full, and the degradation is
- * sublinear in window size: attention spreads thinner as prompts grow, so
- * larger windows earn diminishing marginal usable depth and saturate at
- * `LARGE_WINDOW_CEILING`.
- *
- * Piecewise-linear interpolation guarantees monotonicity: a larger window
- * never receives a lower threshold than a smaller window.
- */
-export const CURVE_ANCHORS: readonly CurveAnchor[] = [
-  { window: 0, threshold: 0 },
-  { window: 64_000, threshold: 41_600 }, // 65.0%
-  { window: 131_072, threshold: 94_372 }, // 72.0%
-  { window: 200_000, threshold: 130_000 }, // 65.0%
-  { window: 262_144, threshold: 157_286 }, // 60.0%
-  { window: 400_000, threshold: 172_000 }, // 43.0%
-  { window: 512_000, threshold: LARGE_WINDOW_CEILING }, // 35.2%
-];
 
 function isPositiveFinite(value: number | null | undefined): value is number {
   return typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -87,57 +58,40 @@ export function effectiveMaxTokens(maxTokens?: number | null): number {
 /**
  * Tokens that must stay free below the tuned threshold.
  *
- * The `NATIVE_RESERVE + 1` term keeps the tuned threshold strictly below Pi's
- * own trigger, so a model with a very small output limit still compacts earlier
- * than the built-in policy rather than at the same point.
+ * Derived only from the window: the larger of 20% of the window and Pi's
+ * native 16384-token reserve, plus one so this policy always fires first.
  */
-export function reserveTokens(maxTokens?: number | null): number {
-  return Math.max(effectiveMaxTokens(maxTokens) + SYSTEM_SAFETY, NATIVE_RESERVE + 1);
+export function reserveTokens(contextWindow?: number | null): number {
+  const proportional = isPositiveFinite(contextWindow)
+    ? Math.floor(Math.floor(contextWindow) * (100 - TARGET_PERCENT) / 100)
+    : 0;
+  return Math.max(proportional, NATIVE_RESERVE + 1);
 }
 
 /**
- * Highest threshold that still leaves the required headroom.
- *
- * This is the output-safety guard: it can never exceed Pi's native threshold,
- * and it never starves the next turn of room for thinking tokens plus the
- * summarisation request.
+ * Highest threshold that still fires before Pi's native trigger.
  */
 export function maxSafeThreshold(context: ThresholdContext): number | undefined {
   if (!isPositiveFinite(context.contextWindow)) return undefined;
-  return Math.floor(context.contextWindow) - reserveTokens(context.maxTokens);
+  return Math.floor(context.contextWindow) - (NATIVE_RESERVE + 1);
 }
 
 /**
- * Unconstrained target threshold for a window, interpolated monotonically
- * across `CURVE_ANCHORS` and capped at `LARGE_WINDOW_CEILING`.
+ * Unconstrained target threshold: `TARGET_PERCENT` of the declared window.
+ *
+ * A larger window always receives a higher token threshold, so mixed catalogs
+ * stay monotonic without a separate ceiling for 1M-class models.
  */
 export function idealThreshold(context: ThresholdContext): number | undefined {
   if (!isPositiveFinite(context.contextWindow)) return undefined;
   const window = Math.floor(context.contextWindow);
   if (window <= MIN_THRESHOLD) return undefined;
-
-  for (let i = 1; i < CURVE_ANCHORS.length; i += 1) {
-    const lo = CURVE_ANCHORS[i - 1]!;
-    const hi = CURVE_ANCHORS[i]!;
-    if (window <= hi.window) {
-      const span = hi.window - lo.window;
-      const delta = hi.threshold - lo.threshold;
-      return Math.floor(lo.threshold + (delta * (window - lo.window)) / span);
-    }
-  }
-
-  return LARGE_WINDOW_CEILING;
+  return Math.floor((window * TARGET_PERCENT) / 100);
 }
 
 /**
- * Final threshold for a window: the tier target, clamped by the output-safety
- * guard.
- *
- * Returns `undefined` when no threshold can satisfy the guard, which happens
- * when a model declares an output limit too large for its own window. Standing
- * down is deliberate: Pi's native compaction still protects the session, and
- * firing a threshold that cannot leave room for the next turn only converts a
- * bad configuration into a truncated turn.
+ * Final threshold for a window: 80% of the window, never later than Pi's
+ * native `window - 16384` trigger.
  */
 export function computeThreshold(context: ThresholdContext): number | undefined {
   const ideal = idealThreshold(context);
@@ -147,7 +101,7 @@ export function computeThreshold(context: ThresholdContext): number | undefined 
   return Math.min(ideal, safe);
 }
 
-/** Clamps an explicitly requested token count with the same guards as the curve. */
+/** Clamps an explicitly requested token count so it still beats Pi's native trigger. */
 export function clampThreshold(tokens: number, context: ThresholdContext): number | undefined {
   const safe = maxSafeThreshold(context);
   if (safe === undefined || safe < MIN_THRESHOLD) return undefined;
@@ -389,7 +343,7 @@ export class CompactionGuard {
     this.#specSource = spec ? source : "curve";
   }
 
-  /** Drops the session override and returns to the tier curve. */
+  /** Drops the session override and returns to the window-percent target. */
   resetSpec(): void {
     this.#spec = null;
     this.#specSource = "curve";
@@ -469,7 +423,7 @@ export class CompactionGuard {
     // summary request per turn.
     if (
       this.#compactedTokens !== null &&
-      input.tokens < this.#compactedTokens + reserveTokens(input.maxTokens)
+      input.tokens < this.#compactedTokens + reserveTokens(input.contextWindow)
     ) {
       return { compact: false, reason: "insufficient-growth", threshold };
     }

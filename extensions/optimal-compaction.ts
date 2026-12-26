@@ -2,9 +2,9 @@
  * Proactive compaction for Pi.
  *
  * Pi compacts when the projected context crosses `contextWindow - 16384`, which
- * is too late for large windows and for reasoning models. This extension watches
- * `agent_settled` — after a run has fully settled, never mid-turn — and asks Pi
- * to compact once the context crosses a window-aware threshold.
+ * is too late for large windows. This extension watches `agent_settled` — after
+ * a run has fully settled, never mid-turn — and asks Pi to compact once the
+ * context crosses 80% of the declared context window.
  *
  * The threshold, the guards and the override parsing all live in
  * `../src/policy.ts` so they can be tested without a running agent.
